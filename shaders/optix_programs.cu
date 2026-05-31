@@ -202,6 +202,11 @@ extern "C" __global__ void __raygen__bdpt(){
 
     float3 L = {0,0,0};
 
+    // Denoiser-guide AOVs (written from the FIRST sample's primary hit only).
+    float3 aov_albedo_val = {0,0,0};
+    float3 aov_normal_val = {0,0,0};
+    bool   aov_written    = false;
+
     for(int s=0; s<params.samples_per_pixel; ++s){
         // ── Camera ray ─────────────────────────────────────────────────────
         float jx = (float)ix + rng.f32();
@@ -235,7 +240,24 @@ extern "C" __global__ void __raygen__bdpt(){
 
         for(int depth=0; depth<MAX_DEPTH && cam_len<16; ++depth){
             HitPayload pay = trace(cur_origin, cur_dir);
-            if(!pay.hit) break;
+            if(!pay.hit){
+                // Primary-ray miss: record sky color as albedo, zero normal
+                if(depth==0 && !aov_written){
+                    aov_albedo_val = params.sky.horizon_color;
+                    aov_normal_val = {0,0,0};
+                    aov_written    = true;
+                }
+                break;
+            }
+
+            // First primary hit: capture AOV guides for the denoiser
+            if(depth==0 && !aov_written){
+                aov_albedo_val = (pay.mat.type == MatType::Emitter)
+                                 ? clamp3(pay.mat.emission * 0.1f, 0.f, 1.f)
+                                 : pay.mat.albedo;
+                aov_normal_val = pay.normal;
+                aov_written    = true;
+            }
 
             PathVertex& cv = cam_path[cam_len++];
             cv.pos       = pay.pos;
@@ -391,7 +413,7 @@ extern "C" __global__ void __raygen__bdpt(){
 
     L = L / (float)params.samples_per_pixel;
 
-    // Accumulate
+    // Accumulate running mean
     AccumPixel& pix = params.accum_buffer[pixel_idx];
     float n = pix.color.w + 1.f;
     float t = 1.f/n;
@@ -400,24 +422,10 @@ extern "C" __global__ void __raygen__bdpt(){
     pix.color.z = pix.color.z*(1.f-t) + L.z*t;
     pix.color.w = n;
 
-    // Tonemap (ACES approx) and write to display
-    float3 hdr   = {pix.color.x, pix.color.y, pix.color.z};
-    float  a=2.51f, b=0.03f, c=2.43f, d=0.59f, e=0.14f;
-    float3 ldr;
-    ldr.x = clampf((hdr.x*(a*hdr.x+b))/(hdr.x*(c*hdr.x+d)+e),0.f,1.f);
-    ldr.y = clampf((hdr.y*(a*hdr.y+b))/(hdr.y*(c*hdr.y+d)+e),0.f,1.f);
-    ldr.z = clampf((hdr.z*(a*hdr.z+b))/(hdr.z*(c*hdr.z+d)+e),0.f,1.f);
-    // Gamma 2.2
-    ldr.x = powf(ldr.x, 1.f/2.2f);
-    ldr.y = powf(ldr.y, 1.f/2.2f);
-    ldr.z = powf(ldr.z, 1.f/2.2f);
-
-    params.display_buffer[pixel_idx] = make_uchar4(
-        (unsigned char)(ldr.x*255.f),
-        (unsigned char)(ldr.y*255.f),
-        (unsigned char)(ldr.z*255.f),
-        255
-    );
+    // Hand off resolved HDR mean to the denoiser stage (run by host on this stream)
+    params.hdr_resolved[pixel_idx] = make_float4(pix.color.x, pix.color.y, pix.color.z, 1.f);
+    params.aov_albedo [pixel_idx] = make_float4(aov_albedo_val.x, aov_albedo_val.y, aov_albedo_val.z, 0.f);
+    params.aov_normal [pixel_idx] = make_float4(aov_normal_val.x, aov_normal_val.y, aov_normal_val.z, 0.f);
 }
 
 // ── Closest-hit program ───────────────────────────────────────────────────────

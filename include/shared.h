@@ -68,7 +68,10 @@ struct AccumPixel {
 struct LaunchParams {
     // Output
     AccumPixel*  accum_buffer;
-    uchar4*      display_buffer;   // RGBA8 for OpenGL
+    float4*      hdr_resolved;     // resolved running-mean HDR (input to denoiser)
+    float4*      aov_albedo;       // primary-hit base color    (denoiser guide)
+    float4*      aov_normal;       // primary-hit world normal  (denoiser guide)
+    uchar4*      display_buffer;   // RGBA8 for OpenGL (written by tonemap kernel)
     int          width;
     int          height;
     int          frame_index;      // monotonically increasing

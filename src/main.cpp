@@ -152,10 +152,6 @@ int main(){
     double cam_speed     = 0.02;       // path units per second (slow dolly)
     int    total_samples = 0;
     float  fps           = 0.f;
-    float3 last_cam_pos  = {1e9f,0,0};
-
-    const float cam_move_thresh = 0.005f; // reset accumulation if cam moved more than this
-
     while(!glfwWindowShouldClose(window) && !g_quit){
         glfwPollEvents();
         if(g_quit) break;
@@ -173,15 +169,13 @@ int main(){
         float    t   = (float)cam_time;
         CameraState cam = eval_camera_path(t);
 
-        // Detect camera movement and reset accumulation
-        float3 dp = { cam.pos.x - last_cam_pos.x,
-                      cam.pos.y - last_cam_pos.y,
-                      cam.pos.z - last_cam_pos.z };
-        float moved = sqrtf(dp.x*dp.x+dp.y*dp.y+dp.z*dp.z);
-        if(moved > cam_move_thresh){
+        // While the camera is animating, EVERY frame is a fresh view — the
+        // running-mean accumulator would otherwise blend stale samples across
+        // changing geometry and the denoiser would output a smeary mess.
+        // Reset every moving frame; only accumulate when paused.
+        if(!g_paused){
             renderer.reset_accumulation();
             total_samples = 0;
-            last_cam_pos  = cam.pos;
         }
 
         LaunchParams lp = make_launch_params(cam, WIDTH, HEIGHT);

@@ -49,6 +49,10 @@ public:
 
     CUdeviceptr d_display_buffer = 0;  // RGBA8, width*height uchar4
     CUdeviceptr d_accum_buffer   = 0;  // AccumPixel, width*height
+    CUdeviceptr d_hdr_resolved   = 0;  // float4, raygen output (denoiser input)
+    CUdeviceptr d_hdr_denoised   = 0;  // float4, denoiser output (tonemap input)
+    CUdeviceptr d_aov_albedo     = 0;  // float4, primary-hit base color (denoiser guide)
+    CUdeviceptr d_aov_normal     = 0;  // float4, primary-hit world normal (denoiser guide)
     int         width  = 0;
     int         height = 0;
 
@@ -57,6 +61,7 @@ private:
     void create_pipeline();
     void build_sbt(const std::vector<GpuMesh>& meshes);
     void build_accel(const std::vector<GpuMesh>& meshes);
+    void create_denoiser();
 
     OptixDeviceContext  m_ctx      = nullptr;
     OptixPipeline       m_pipeline = nullptr;
@@ -78,4 +83,15 @@ private:
 
     CUdeviceptr d_launch_params = 0;
     int         m_frame_index   = 0;
+
+    // OptiX denoiser
+    OptixDenoiser  m_denoiser       = nullptr;
+    CUdeviceptr    d_denoiser_state = 0;
+    CUdeviceptr    d_denoiser_scratch = 0;
+    size_t         m_denoiser_state_size   = 0;
+    size_t         m_denoiser_scratch_size = 0;
 };
+
+// Forward decl for tonemap launcher defined in shaders/tonemap.cu
+extern "C" void launch_tonemap(const float4* hdr, uchar4* display,
+                               int width, int height, cudaStream_t stream);

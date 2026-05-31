@@ -32,27 +32,40 @@ Renderer::Renderer(int w, int h) : width(w), height(h) {
 
     size_t accum_bytes   = w * h * sizeof(AccumPixel);
     size_t display_bytes = w * h * sizeof(uchar4);
+    size_t hdr_bytes     = w * h * sizeof(float4);
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_accum_buffer),   accum_bytes));
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_display_buffer), display_bytes));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_hdr_resolved),   hdr_bytes));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_hdr_denoised),   hdr_bytes));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_aov_albedo),     hdr_bytes));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_aov_normal),     hdr_bytes));
     CUDA_CHECK(cudaMemset(reinterpret_cast<void*>(d_accum_buffer), 0, accum_bytes));
 
     CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_launch_params), sizeof(LaunchParams)));
 
     init_optix();
     create_pipeline();
+    create_denoiser();
 }
 
 Renderer::~Renderer(){
+    if(m_denoiser) optixDenoiserDestroy(m_denoiser);
     if(m_pipeline) optixPipelineDestroy(m_pipeline);
     if(m_module)   optixModuleDestroy(m_module);
     if(m_ctx)      optixDeviceContextDestroy(m_ctx);
     cudaFree(reinterpret_cast<void*>(d_accum_buffer));
     cudaFree(reinterpret_cast<void*>(d_display_buffer));
+    cudaFree(reinterpret_cast<void*>(d_hdr_resolved));
+    cudaFree(reinterpret_cast<void*>(d_hdr_denoised));
+    cudaFree(reinterpret_cast<void*>(d_aov_albedo));
+    cudaFree(reinterpret_cast<void*>(d_aov_normal));
     cudaFree(reinterpret_cast<void*>(d_launch_params));
     cudaFree(reinterpret_cast<void*>(d_sbt_raygen));
     cudaFree(reinterpret_cast<void*>(d_sbt_miss));
     cudaFree(reinterpret_cast<void*>(d_sbt_hitgroup));
     cudaFree(reinterpret_cast<void*>(d_accel_output));
+    cudaFree(reinterpret_cast<void*>(d_denoiser_state));
+    cudaFree(reinterpret_cast<void*>(d_denoiser_scratch));
 }
 
 // ── init_optix ─────────────────────────────────────────────────────────────────
@@ -281,10 +294,36 @@ void Renderer::build_sbt(const std::vector<GpuMesh>& meshes){
     m_sbt.hitgroupRecordCount         = (unsigned int)hit_count;
 }
 
+// ── create_denoiser ────────────────────────────────────────────────────────────
+void Renderer::create_denoiser(){
+    OptixDenoiserOptions opts = {};
+    opts.guideAlbedo  = 1;      // primary-hit base color
+    opts.guideNormal  = 1;      // primary-hit world normal
+    opts.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
+    OPTIX_CHECK(optixDenoiserCreate(m_ctx, OPTIX_DENOISER_MODEL_KIND_HDR, &opts, &m_denoiser));
+
+    OptixDenoiserSizes sizes = {};
+    OPTIX_CHECK(optixDenoiserComputeMemoryResources(m_denoiser,
+        (unsigned)width, (unsigned)height, &sizes));
+    m_denoiser_state_size   = sizes.stateSizeInBytes;
+    m_denoiser_scratch_size = sizes.withoutOverlapScratchSizeInBytes;
+
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_denoiser_state),   m_denoiser_state_size));
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_denoiser_scratch), m_denoiser_scratch_size));
+
+    OPTIX_CHECK(optixDenoiserSetup(m_denoiser, m_stream,
+        (unsigned)width, (unsigned)height,
+        d_denoiser_state,   m_denoiser_state_size,
+        d_denoiser_scratch, m_denoiser_scratch_size));
+}
+
 // ── render_frame ───────────────────────────────────────────────────────────────
 void Renderer::render_frame(const LaunchParams& host_params){
     LaunchParams p = host_params;
     p.accum_buffer   = reinterpret_cast<AccumPixel*>(d_accum_buffer);
+    p.hdr_resolved   = reinterpret_cast<float4*>(d_hdr_resolved);
+    p.aov_albedo     = reinterpret_cast<float4*>(d_aov_albedo);
+    p.aov_normal     = reinterpret_cast<float4*>(d_aov_normal);
     p.display_buffer = reinterpret_cast<uchar4*>(d_display_buffer);
     p.scene_handle   = m_scene_handle;
     p.frame_index    = m_frame_index++;
@@ -292,11 +331,53 @@ void Renderer::render_frame(const LaunchParams& host_params){
 
     CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(d_launch_params), &p,
                                sizeof(LaunchParams), cudaMemcpyHostToDevice, m_stream));
+
+    // 1. Path-trace into accum + hdr_resolved
     OPTIX_CHECK(optixLaunch(m_pipeline, m_stream,
         d_launch_params, sizeof(LaunchParams),
         &m_sbt,
         (unsigned int)width, (unsigned int)height, 1
     ));
+
+    // 2. Denoise hdr_resolved -> hdr_denoised
+    OptixImage2D layer_in = {};
+    layer_in.data               = d_hdr_resolved;
+    layer_in.width              = (unsigned)width;
+    layer_in.height             = (unsigned)height;
+    layer_in.rowStrideInBytes   = (unsigned)(width * sizeof(float4));
+    layer_in.pixelStrideInBytes = (unsigned)sizeof(float4);
+    layer_in.format             = OPTIX_PIXEL_FORMAT_FLOAT4;
+
+    OptixImage2D layer_out = layer_in;
+    layer_out.data = d_hdr_denoised;
+
+    OptixDenoiserLayer layer = {};
+    layer.input  = layer_in;
+    layer.output = layer_out;
+
+    // Guide layers: albedo + normal AOVs share format/stride with the HDR layer
+    OptixImage2D albedo_img = layer_in; albedo_img.data = d_aov_albedo;
+    OptixImage2D normal_img = layer_in; normal_img.data = d_aov_normal;
+
+    OptixDenoiserGuideLayer guide = {};
+    guide.albedo = albedo_img;
+    guide.normal = normal_img;
+    OptixDenoiserParams dn_params = {};
+    dn_params.blendFactor      = 0.f;    // 0 = fully denoised, 1 = passthrough
+    dn_params.hdrIntensity     = 0;      // optional auto-exposure buffer
+    dn_params.hdrAverageColor  = 0;
+
+    OPTIX_CHECK(optixDenoiserInvoke(m_denoiser, m_stream, &dn_params,
+        d_denoiser_state, m_denoiser_state_size,
+        &guide, &layer, 1,
+        0, 0,
+        d_denoiser_scratch, m_denoiser_scratch_size));
+
+    // 3. Tonemap hdr_denoised -> display_buffer (uchar4)
+    launch_tonemap(reinterpret_cast<const float4*>(d_hdr_denoised),
+                   reinterpret_cast<uchar4*>(d_display_buffer),
+                   width, height, m_stream);
+
     CUDA_CHECK(cudaStreamSynchronize(m_stream));
 }
 

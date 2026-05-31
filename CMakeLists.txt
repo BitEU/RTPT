@@ -140,6 +140,7 @@ add_executable(rtpt
     src/renderer.cpp
     src/scene.cpp
     src/display.cpp
+    shaders/tonemap.cu          # regular CUDA — compiled by CMake's CUDA language (uses CUDA 13.3)
 )
 add_dependencies(rtpt embed_ptx)
 
