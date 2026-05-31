@@ -1,0 +1,33 @@
+# Build output
+/build/
+/out/
+/cmake-build-*/
+
+# IDE / editor
+/.claude/
+/.vs/
+/.vscode/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+CMakeSettings.json
+
+# Compiled artifacts
+*.obj
+*.o
+*.lib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.ptx
+*.optixir
+
+# Generated headers
+/ptx_embedded.h
+
+# OS
+Thumbs.db
+.DS_Store
